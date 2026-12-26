@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+#
+# smoke - check the plugin end to end with real VMs
+#
+#   scripts/smoke GEM
+#   BOX=hako/fedora-45 make smoke
+#
+# Installs GEM into a throwaway VAGRANT_HOME (your own plugins are untouched;
+# your boxes are shared through a symlink), then boots three machines, two from
+# boxes and one from a Lima template, and checks shared folders, private
+# networks, forwarded ports and every command. The boxes must be raw, libvirt
+# or vz ones you already have. The template's image is downloaded if Lima
+# doesn't have it yet.
+#
+# Uses host ports 18080 to 18083. Exit status is 1 if any check fails.
+
+set -uo pipefail
+
+(($# == 1)) || { echo "usage: scripts/smoke GEM" >&2; exit 1; }
+GEM=$(cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
+readonly GEM BOX=${BOX:-hako/ubuntu-26.04} BOX2=${BOX2:-hako/alpine-3.24}
+readonly TEMPLATE=${TEMPLATE:-template:ubuntu-26.04}
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/lima-smoke.XXXXXX")
+readonly WORK PROJECT=$WORK/smoke
+export VAGRANT_HOME=$WORK/vagrant-home VAGRANT_DEFAULT_PROVIDER=lima
+
+failures=0
+ok() { printf '  ✓ %s\n' "$1"; }
+bad() { printf '  ✗ %s\n' "$1"; failures=$((failures + 1)); }
+step() { printf '\n== %s (%ss)\n' "$1" "$SECONDS"; }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+vg() { (cd "$PROJECT" && vagrant "$@" </dev/null); }
+run() { # LOG ARGS...: a vagrant command that must succeed
+  local log=$WORK/$1.log; shift
+  if vg "$@" >"$log" 2>&1; then ok "vagrant $*"; else bad "vagrant $*:"; tail -30 "$log"; fi
+}
+# Plain ssh with Vagrant's own settings, which is much faster than `vagrant ssh`
+in_guest() { ssh -n -F "$WORK/ssh-config" "$1" "$2" 2>/dev/null; }
+ssh_config() { vg ssh-config >"$WORK/ssh-config" 2>/dev/null; }
+ssh_port() { awk -v m="$1" '$1 == "Host" { h = $2 } $1 == "Port" && h == m { print $2 }' "$WORK/ssh-config"; }
+instance() { cat "$PROJECT/.vagrant/machines/$1/lima/id" 2>/dev/null; }
+state() { limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }'; }
+# Lima opens a host port about a second after the guest starts listening
+fetch() { for _ in 1 2 3 4 5 6; do curl -sf -m 3 "$1" && return; sleep 1; done; return 1; }
+
+cleanup() {
+  [[ -d $PROJECT/.vagrant ]] && vg destroy -f >/dev/null 2>&1
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+mkdir -p "$VAGRANT_HOME" "$PROJECT/data"
+ln -s "$HOME/.vagrant.d/boxes" "$VAGRANT_HOME/boxes"
+vagrant plugin install "$GEM" >"$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; exit 1; }
+echo from-host >"$PROJECT/data/host.txt"
+cat >"$PROJECT/Vagrantfile" <<EOF
+Vagrant.configure("2") do |config|
+  config.vm.box_check_update = false
+  config.vm.provider(:lima) { |lima| lima.memory = 1024 }
+  config.vm.define "web" do |web|
+    web.vm.box = "$BOX"
+    web.vm.hostname = "smoke-web"
+    web.vm.network "private_network", ip: "192.168.77.11"
+    web.vm.network "forwarded_port", guest: 8000, host: (ENV["WEB_PORT"] || 18080).to_i
+    web.vm.network "forwarded_port", guest: 8001, host: 18081
+    web.vm.network "forwarded_port", guest: 8002, host: 18082, host_ip: "0.0.0.0"
+    web.vm.synced_folder "data", ENV["DATA"] || "/data", mount_options: ["ro"]
+    web.vm.synced_folder "made", "/srv/made", create: true
+    web.vm.provider(:lima) { |lima| lima.cpus = (ENV["CPUS"] || 2).to_i }
+    web.vm.provision "shell", inline: "echo provisioned >> /provisioned"
+  end
+  config.vm.define "db" do |db|
+    db.vm.box = "$BOX2"
+    db.vm.network "private_network", ip: ENV["DB_IP"] || "192.168.77.12"
+  end
+  config.vm.define "tmpl" do |tmpl|
+    tmpl.vm.network "private_network", type: "dhcp"
+    tmpl.vm.synced_folder ".", "/vagrant", disabled: true
+    tmpl.vm.provider(:lima) { |lima| lima.template = "$TEMPLATE" }
+  end
+end
+EOF
+
+step "web from $BOX, db from $BOX2, tmpl from $TEMPLATE"
+run up up
+((failures == 0)) || exit 1
+ssh_config
+WEB=$(instance web) DB=$(instance db) TMPL=$(instance tmpl) PORT=$(ssh_port web)
+check "each has its own SSH port" '[[ $(awk "\$1 == \"Port\" { print \$2 }" "$WORK/ssh-config" | sort -u | wc -l) -eq 3 ]]'
+check "each runs commands as vagrant" \
+  '[[ $(in_guest web whoami)$(in_guest db whoami)$(in_guest tmpl whoami) == vagrantvagrantvagrant ]]'
+check "provisioner ran, and the hostname is set" \
+  '[[ $(in_guest web "cat /provisioned; hostname") == provisioned?smoke-web* ]]'
+
+step "Shared folders"
+in_guest web "echo from-web > /vagrant/web.txt"
+in_guest db "echo from-db > /vagrant/db.txt"
+check "guests write to /vagrant, and the host sees it" \
+  '[[ $(cat "$PROJECT/web.txt" "$PROJECT/db.txt") == from-web?from-db ]]'
+check "one guest sees the other's file" '[[ $(in_guest db "cat /vagrant/web.txt") == from-web ]]'
+check "a read-only folder can be read but not written" \
+  '[[ $(in_guest web "cat /data/host.txt") == from-host ]] && ! in_guest web "sudo touch /data/x"'
+check "a missing host folder is created" \
+  'in_guest web "touch /srv/made/x" && [[ -f $PROJECT/made/x ]]'
+check "a disabled folder isn't shared, nor is the template's" \
+  '[[ $(in_guest tmpl "grep -c virtiofs /proc/mounts") == 0 ]]'
+
+step "Private network and forwarded ports"
+serve='cd /vagrant/data && for a in "0.0.0.0 8000" "192.168.77.11 8001" ":: 8002" "0.0.0.0 8003"; do
+  set -- $a; nohup python3 -m http.server --bind $1 $2 >/dev/null 2>&1 </dev/null & done; sleep 1'
+in_guest web "$serve"
+check "db reaches web at its private address" \
+  '[[ $(in_guest db "wget -qO- -T 5 http://192.168.77.11:8000/host.txt") == from-host ]]'
+check "web reaches db at its private address" 'in_guest web "ping -c 1 -W 3 192.168.77.12 >/dev/null"'
+check "tmpl, on DHCP, reaches web by its Lima name" \
+  '[[ $(in_guest tmpl "curl -s -m 5 http://lima-$WEB.internal:8000/host.txt") == from-host ]]'
+check "guests reach the internet" 'in_guest db "wget -qO /dev/null -T 10 https://example.com"'
+check "host reaches a forwarded port" '[[ $(fetch http://127.0.0.1:18080/host.txt) == from-host ]]'
+check "... for a service on the private address only" '[[ $(fetch http://127.0.0.1:18081/host.txt) == from-host ]]'
+check "... for a service on IPv6 ::" '[[ $(fetch http://127.0.0.1:18082/host.txt) == from-host ]]'
+check "it's opened on localhost only, unless host_ip says otherwise" \
+  '[[ $(lsof -nP -iTCP:18080 -sTCP:LISTEN) == *127.0.0.1:18080* && $(lsof -nP -iTCP:18082 -sTCP:LISTEN) == *\*:18082* ]]'
+check "other guest ports aren't forwarded" '! curl -s -m 2 http://127.0.0.1:8003/ >/dev/null'
+check "vagrant port lists them" 'vg port web | grep -q "8000 (guest) => 18080 (host)"'
+
+step "Commands"
+# These don't depend on each other, so they run at the same time.
+web_changes() {
+  CPUS=3 DATA=/moved WEB_PORT=18083 run reload reload web
+  check "reload applies changed CPUs, folders and ports" \
+    '[[ $(in_guest web "nproc; cat /moved/host.txt") == 3?from-host ]] && grep -q "8000 (guest) => 127.0.0.1:18083" "$WORK/reload.log"'
+  check "web keeps its SSH port, and /data is unmounted" \
+    'in_guest web "! mountpoint -q /data"'
+  check "provisioners don't run again" '[[ $(in_guest web "wc -l < /provisioned") -eq 1 ]]'
+  run provision provision web
+  check "... except with vagrant provision" '[[ $(in_guest web "wc -l < /provisioned") -eq 2 ]]'
+}
+guest_reboot() {
+  in_guest db "sudo poweroff"
+  for _ in $(seq 60); do [[ $(state "$DB") == Stopped ]] && break; sleep 0.5; done
+  check "db shows as stopped after shutting itself down" 'vg status db | grep -q "db *stopped"'
+  DB_IP=192.168.77.11 vg up db >"$WORK/conflict.log" 2>&1
+  check "an address another machine has is refused" 'grep -q "192.168.77.11 is already used" "$WORK/conflict.log"'
+  run up-again up db
+  check "db is back at its address" 'in_guest db "ip -4 addr" | grep -q "192.168.77.12/24"'
+}
+template_halt() {
+  run halt halt tmpl
+  check "tmpl is stopped" '[[ $(state "$TMPL") == Stopped ]]'
+  limactl delete "$TMPL" >/dev/null 2>&1
+  check "deleted with limactl, it is not created" 'vg status tmpl | grep -q "tmpl *not created"'
+}
+parts=(web_changes guest_reboot template_halt) pids=()
+for part in "${parts[@]}"; do
+  (failures=0; "$part"; exit "$failures") >"$WORK/$part.out" 2>&1 &
+  pids+=($!)
+done
+for i in "${!parts[@]}"; do
+  wait "${pids[$i]}" || failures=$((failures + $?))
+  cat "$WORK/${parts[$i]}.out"
+done
+ssh_config
+check "web still has SSH port $PORT" '[[ $(ssh_port web) == "$PORT" ]]'
+
+step "Destroy"
+run destroy destroy -f
+check "no instance is left" '[[ -z $(state "$WEB")$(state "$DB")$(state "$TMPL") ]]'
+
+echo
+if ((failures == 0)); then echo "PASS (${SECONDS}s)"; else echo "FAIL: $failures check(s) (${SECONDS}s)"; fi
+[[ -n ${KEEP_LOGS:-} ]] && mkdir -p "$KEEP_LOGS" && cp "$WORK"/*.log "$KEEP_LOGS"
+((failures == 0))
