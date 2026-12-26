@@ -1,0 +1,20 @@
+#!/bin/sh
+# Stands in for limactl in driver_test.rb. Logs its arguments to $FAKE_LOG.
+echo "$*" >>"$FAKE_LOG"
+shift 2 # --tty=false --log-format=json
+log() { printf '{"level":"%s","msg":"%s","time":"now"}\n' "$1" "$2" >&2; }
+case $1 in
+  --version) echo "limactl version ${FAKE_VERSION:-2.2.1}" ;;
+  list)
+    [ -n "$FAKE_DIR" ] || { log warning "No instance found."; exit 0; }
+    printf '{"name":"one","status":"Running","dir":"%s"}\n{"name":"two","status":"Stopped","dir":"/x/two"}\n' "$FAKE_DIR"
+    ;;
+  template) printf '%s\n' "${FAKE_TEMPLATE-cpus: 4}" ;;
+  start)
+    log info "Starting"
+    echo "not json" >&2
+    log fatal "it broke"
+    exit 1
+    ;;
+  validate) [ -z "$FAKE_INVALID" ] || { log fatal "field is wrong"; exit 1; } ;;
+esac

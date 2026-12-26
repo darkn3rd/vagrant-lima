@@ -1,0 +1,74 @@
+en:
+  vagrant_lima:
+    already_running: "The machine is already running."
+    already_stopped: "The machine is already stopped."
+    not_created: "The machine is not created. Run `vagrant up` first."
+    not_running: "The machine is not running. Run `vagrant up` to start it."
+    will_not_destroy: "The machine will not be destroyed, since the confirmation was declined."
+    creating_from_box: "Creating a Lima instance from box '%{name}' (%{provider} format)..."
+    creating_from_template: "Creating a Lima instance from '%{template}'..."
+    starting: "Starting Lima instance %{name}..."
+    stopping: "Stopping the VM..."
+    destroying: "Deleting Lima instance %{name}..."
+    checking_folders: "Checking shared folders..."
+    mount_options_ignored: |-
+      The lima provider only supports the mount options "ro" and "rw".
+      Ignoring: %{options}.
+    forwarding_ports: "Forwarding ports..."
+    forwarding_port: "%{guest} (guest) => %{host} (host, %{protocol})"
+    networks_ignored: |-
+      The lima provider supports forwarded_port, and private_network with an
+      IPv4 address or DHCP. Ignoring: %{networks}.
+    configuring_networks: "Configuring private networks..."
+
+    states:
+      short_not_created: "not created"
+      long_not_created: |-
+        The machine has not been created. Run `vagrant up` to create it.
+      short_running: "running"
+      long_running: |-
+        The VM is running, as Lima instance %{name}. Use `vagrant halt` to stop it.
+      short_stopped: "stopped"
+      long_stopped: |-
+        The VM is stopped. Run `vagrant up` to start it.
+      short_broken: "broken"
+      long_broken: |-
+        Lima reports a problem with instance %{name}; `limactl list` shows what
+        it is. `vagrant halt -f` and `vagrant up` may bring it back.
+
+    errors:
+      limactl_not_found: |-
+        limactl was not found (looked for '%{path}'). Install Lima with
+
+          brew install lima
+
+        or set `lima.limactl_path` in your Vagrantfile.
+      limactl_too_old: |-
+        Lima %{version} is too old: the lima provider needs %{minimum} or later.
+      limactl_failed: |-
+        `%{command}` failed:
+
+        %{output}
+      start_failed: |-
+        Lima could not start instance %{name}:
+
+        %{output}
+
+        The logs are ha.stderr.log (Lima) and serial*.log (the guest's console)
+        in %{dir}. An image can only start under Lima if it has cloud-init.
+      box_disk_not_found: |-
+        No disk image was found in the box '%{box}' at %{path}.
+      template_invalid: |-
+        The Lima template '%{template}' can't be used: %{message}
+      address_in_use: |-
+        The private network address %{ip} is already used by the running Lima
+        instance %{name}. All projects share Lima's network, so every machine
+        needs an address of its own. Pick another one, or stop that instance.
+      address_not_set: |-
+        The private network addresses could not be set in the guest: %{addresses}
+      folder_not_mounted: |-
+        The shared folder %{path} is not mounted in the guest. Its kernel may not
+        support the way Lima shares folders (virtiofs with vz, 9p with QEMU).
+        Giving the folder `type: "rsync"` works with any kernel, and so may setting
+        `lima.mount_type` to "reverse-sshfs". The logs of `limactl start` are in
+        ~/.lima/NAME/ha.stderr.log; `vagrant status` shows the instance's NAME.

@@ -1,0 +1,40 @@
+# Two machines on a private network, with a shared folder and a port on the
+# Mac's localhost:
+#
+#   vagrant up --provider lima
+#   curl http://localhost:8080/
+#   vagrant ssh db -c 'curl http://192.168.56.10/'
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "hako/ubuntu-26.04"
+
+  config.vm.provider :lima do |lima|
+    lima.cpus   = 2
+    lima.memory = 2048 # MiB
+
+    # Every other option, with its default:
+    # lima.template        = nil         # a Lima template in place of the box
+    # lima.disk_size       = nil         # GiB; nil is Lima's default, 100
+    # lima.vm_type         = nil         # "vz" or "qemu"; nil lets Lima pick
+    # lima.mount_type      = nil         # "virtiofs", "9p" or "reverse-sshfs"
+    # lima.private_network = "user-v2"   # Lima network for private_network
+    # lima.settings        = {}          # anything else from lima.yaml
+    # lima.limactl_path    = "limactl"
+  end
+
+  config.vm.define "web" do |web|
+    web.vm.hostname = "web"
+    web.vm.network "private_network", ip: "192.168.56.10"
+    web.vm.network "forwarded_port", guest: 80, host: 8080
+    web.vm.synced_folder "site", "/srv/site", create: true
+    web.vm.provision "shell", inline: <<~SH
+      echo "hello from web" > /srv/site/index.html
+      systemd-run --unit=site --working-directory=/srv/site python3 -m http.server 80
+    SH
+  end
+
+  config.vm.define "db" do |db|
+    db.vm.hostname = "db"
+    db.vm.network "private_network", ip: "192.168.56.11"
+  end
+end
